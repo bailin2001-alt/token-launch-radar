@@ -377,19 +377,42 @@ function renderModel() {
       <tbody>${sectorRows}</tbody></table></div>
 
     <h3>3 · Launch probability, validated</h3>
-    <p class="formula">logit P = b0 + w·[log TVL, age, 7d change, chain count, category]</p>
+    <p class="formula">logit P = b0 + w·[log TVL, age, 7d change, chain count, category, peer odds, category standing]</p>
     <p>A ridge-regularized logistic regression (λ=2 on standardized features) is fit on all
-    ${R.meta.total} protocols with the label “records a token”. Stratified ${p.folds}-fold
-    cross-validation, out-of-fold: <strong>AUC ${p.auc.toFixed(3)}</strong>
+    ${R.meta.total} protocols with the label “records a token”. Beyond the base features it reads
+    <strong>peer odds</strong>: the smoothed token rate among protocols whose primary chain matches,
+    the best such rate across the protocol's chains, and its standing inside its category (TVL
+    percentile, log TVL vs the category median, category size), plus deployment on Ethereum, Solana,
+    Bitcoin or Base. Peer rates carry a base-rate prior of 10 pseudo-observations and are computed
+    from the training reference set only, leave-one-out for reference rows themselves, with
+    standardization moments also taken from the reference set — no label leaks into its own features,
+    in cross-validation or in the walk-forward below.</p>
+    <p>Stratified ${p.folds}-fold cross-validation, out-of-fold (the same protocol and seed as the
+    previous version of this entry, which scored AUC 0.786 / Brier 0.188):
+    <strong>AUC ${p.auc.toFixed(3)}</strong>
     (per fold ${p.perFoldAuc.map((v) => v.toFixed(3)).join(', ')}), Brier ${p.brier.toFixed(3)}
     against a base-rate Brier of ${(p.baseRate * (1 - p.baseRate)).toFixed(3)}, log-loss ${p.logLoss.toFixed(3)}.
-    Base rate ${fmtPct(p.baseRate)} record a token. Applied to the pre-token set, the probability is a
-    propensity proxy: protocols that look like ones that already launched.</p>
+    Repeated over ${p.repeated.seeds} seeds the same protocol gives AUC
+    ${p.repeated.aucMean.toFixed(3)} ± ${p.repeated.aucSd.toFixed(3)} and Brier
+    ${p.repeated.brierMean.toFixed(3)} ± ${p.repeated.brierSd.toFixed(3)}, so the headline is not a
+    seed fluke. Base rate ${fmtPct(p.baseRate)} record a token. Applied to the pre-token set, the
+    probability is a propensity proxy: protocols that look like ones that already launched.</p>
+    <div class="panel"><h4>Walk-forward by listing cohort (train on earlier cohorts, test on the next year)</h4>
+      <table class="plain"><thead><tr><th class="l">Test cohort</th><th>Train n</th><th>Test n</th><th>Test base rate</th><th>AUC</th><th>Brier</th></tr></thead>
+      <tbody>${p.walkForward.map((w) => `<tr><td class="l">${w.testYear}</td><td>${w.trainN}</td><td>${w.testN}</td><td>${fmtPct(w.baseRate)}</td><td>${w.auc.toFixed(3)}</td><td>${w.brier.toFixed(3)}</td></tr>`).join('')}</tbody></table>
+      <p class="muted">Cohort generalization is far weaker than the cross-section: token rates fall
+      steeply by listing year (about 79% for 2021–23 cohorts, 31% for 2026), so a model trained on
+      older cohorts is miscalibrated for newer ones and ranking power drops with it. Protocols with no
+      listing date sit out this test. The label is current token status, not a launch event, so this
+      measures drift, not a launch hazard — it is shown because it is the honest bound on how far the
+      cross-sectional probability should be trusted for young protocols.</p></div>
     <div class="cols">
       <div class="panel"><h4>Coefficients (standardized)</h4>
         <table class="plain"><thead><tr><th class="l">Feature</th><th>Weight</th></tr></thead><tbody>${coefRows}</tbody></table>
-        <p class="muted">Intercept ${fmtSigned(p.intercept, 3)}. Age dominates: the longer a protocol has
-        run, the more likely a token exists — which is also why old tokenless protocols score low.</p></div>
+        <p class="muted">Intercept ${fmtSigned(p.intercept, 3)}. Category and age carry the most weight:
+        lending and DEX protocols usually have tokens, risk curators and capital allocators usually do
+        not yet, and the longer a protocol has run the more likely a token exists — which is also why
+        old tokenless protocols score low.</p></div>
       <div class="panel"><h4>Calibration (out-of-fold)</h4>
         <table class="plain"><thead><tr><th>Predicted bin</th><th>n</th><th>Mean predicted</th><th>Observed</th></tr></thead>
         <tbody>${calRows}</tbody></table>

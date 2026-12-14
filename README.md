@@ -36,10 +36,22 @@ everywhere the point estimate appears.
 
 **Launch probability.** A ridge-regularized logistic regression (λ=2,
 standardized features: log TVL, age, 7-day change, chain count, category
-one-hots) on the snapshot cross-section, label "records a token". Stratified
-5-fold cross-validation out-of-fold: AUC ≈ 0.79, Brier ≈ 0.19 vs 0.25 base-rate,
-with a calibration table on the Model page. It is a propensity proxy, not a
-launch forecast; the caveats are stated in the dashboard.
+one-hots) on the snapshot cross-section, label "records a token", extended
+with peer-odds features: the smoothed token rate on the protocol's primary
+chain, the best such rate across its chains, its TVL standing inside its
+category (percentile, log ratio to the category median, category size), and
+deployment on Ethereum/Solana/Bitcoin/Base. Peer rates use a base-rate prior
+of 10 pseudo-observations and are computed from the training reference set
+only, leave-one-out for reference rows, so no label leaks into its own
+features. Stratified 5-fold cross-validation out-of-fold (same protocol and
+seed as the previous version, which scored AUC 0.786 / Brier 0.188):
+AUC 0.800, Brier 0.182 vs 0.248 base-rate, log-loss 0.545; repeated over five
+seeds AUC 0.798 ± 0.002, Brier 0.182 ± 0.001. A walk-forward by DefiLlama
+listing cohort (train on earlier cohorts, test on 2024/2025/2026) is much
+weaker — AUC 0.60 / 0.55 / 0.77 — because token rates fall steeply by cohort;
+the Model page shows it as the honest bound on trusting the cross-sectional
+probability for young protocols. It is a propensity proxy, not a launch
+forecast; the caveats are stated in the dashboard.
 
 **Farm economics.** EV = P(launch) × FDV × pool share × user share − gas −
 capital opportunity cost, per hour of upkeep. Defaults: $10,000 capital, 10% of
@@ -70,8 +82,8 @@ same bytes, in well under a second.
 ## Layout
 
 - `main.ts` — entry wiring: read snapshot, build, self-check, write outputs.
-- `lib/model.ts` — classification, sector multiples, implied value, logistic
-  launch model, farm EV + Monte Carlo, board/data emission, gate self-check.
+- `lib/model.ts` — classification, sector multiples, implied value, peer-odds logistic
+  launch model with repeated-CV and walk-forward validation, farm EV + Monte Carlo, board/data emission, gate self-check.
 - `lib/stats.ts` — seeded RNG, quantiles, IRLS logistic regression, AUC/Brier/
   log-loss, calibration, stratified folds.
 - `lib/farm.ts` — category-aware farm plans with per-step cost and time.

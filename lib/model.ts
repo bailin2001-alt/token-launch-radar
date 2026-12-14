@@ -19,8 +19,12 @@
 // 3. Launch probability and farm economics. A regularized logistic
 //    regression on the snapshot cross-section (records a token vs records
 //    none) with log TVL, age, momentum, chain count and category features,
-//    validated by stratified 5-fold cross-validation (AUC, Brier, log-loss,
-//    calibration). Its probability for a pre-token protocol is a propensity
+//    plus peer-odds features (smoothed token rates on the protocol's chains
+//    and its standing inside its category), all computed fold-internally
+//    with leave-one-out so no label leaks into its own features. Validated
+//    by stratified 5-fold cross-validation (same protocol as v2), that
+//    protocol repeated over five seeds, and a walk-forward by listing
+//    cohort. Its probability for a pre-token protocol is a propensity
 //    proxy, not a promise. Expected farm value combines that probability,
 //    the implied FDV interval, an assumed airdrop pool share and a capital
 //    share of TVL, minus gas and capital opportunity cost, with a seeded
@@ -245,15 +249,49 @@ export interface ProbabilityModel {
     baseRate: number;
     perFoldAuc: number[];
   };
+  repeated: { seeds: number; aucMean: number; aucSd: number; brierMean: number; brierSd: number };
+  walkForward: {
+    testYear: string;
+    trainN: number;
+    testN: number;
+    baseRate: number;
+    auc: number;
+    brier: number;
+  }[];
   calibration: { lo: number; hi: number; n: number; predicted: number; observed: number }[];
   predict: (p: Protocol) => { prob: number; factors: { label: string; contribution: number }[] };
 }
 
 const CATEGORY_MIN = 20; // one-hot only categories with at least this many members
-const LAMBDA = 2.0; // L2 strength on standardized features
+const LAMBDA = 2.0; // L2 strength on standardized features (unchanged from v2)
+const PEER_PRIOR = 10; // pseudo-observations of base-rate prior in peer-odds rates
+const PEER_CHAINS = ['Ethereum', 'Solana', 'Bitcoin', 'Base'];
 
+/**
+ * Peer-odds launch model. On top of the v2 features (log TVL, age, 7-day
+ * change, chain count, category one-hots) it adds peer features that ask how
+ * often comparable protocols record a token:
+ *   - primary-chain peer odds: smoothed token rate among protocols whose
+ *     first-listed chain matches;
+ *   - best-chain peer odds: the highest such rate across the protocol's chains;
+ *   - standing inside its category: TVL percentile, log TVL vs the category
+ *     median, category size;
+ *   - presence on the four largest chains.
+ * Every peer statistic is computed from the training reference set only, with
+ * leave-one-out for reference rows themselves, and standardization moments
+ * also come from the reference set — so cross-validation folds and the
+ * walk-forward cohorts never see their own labels. Category one-hot selection
+ * and the age/change medians use no labels. Validation is threefold: the same
+ * stratified 5-fold protocol as v2 (seed 20261114), that protocol repeated
+ * over five seeds, and a walk-forward by DefiLlama listing cohort (train on
+ * earlier cohorts, test on the next year; protocols with no listing date sit
+ * out the walk-forward). The label is still current token status, so the
+ * walk-forward measures cohort generalization under drift, not a true
+ * launch hazard.
+ */
 export function launchProbabilityModel(snapshot: Snapshot): ProbabilityModel {
   const protocols = snapshot.protocols;
+  const y = protocols.map((p) => (recordsToken(p) ? 1 : 0));
   const ages = protocols.map((p) => ageYears(p, snapshot.as_of));
   const medianAge = median(ages.filter((a): a is number => a !== null));
   const changes = protocols.map((p) => p.change_7d);
@@ -277,7 +315,21 @@ export function launchProbabilityModel(snapshot: Snapshot): ProbabilityModel {
     '7-day change unreported',
     'log chain count',
   ];
-  const rawFeatures = (p: Protocol): number[] => {
+  const peerLabels = [
+    'peer odds: token rate on primary chain',
+    'peer odds: best token rate across its chains',
+    'TVL percentile within category',
+    'log10 TVL vs category median',
+    'log category size',
+    ...PEER_CHAINS.map((c) => `deployed on ${c}`),
+  ];
+  const featureLabels = [
+    ...continuousLabels,
+    ...hotCategories.map((c) => `category: ${c}`),
+    ...peerLabels,
+  ];
+
+  const rawBase = (p: Protocol): number[] => {
     const age = ageYears(p, snapshot.as_of);
     return [
       Math.log10(Math.max(p.tvl_usd, 1)),
@@ -288,44 +340,181 @@ export function launchProbabilityModel(snapshot: Snapshot): ProbabilityModel {
       Math.log1p(p.chains.length),
     ];
   };
-  const raw = protocols.map(rawFeatures);
-  const means = continuousLabels.map((_, j) => raw.reduce((a, r) => a + r[j]!, 0) / raw.length);
-  const sds = continuousLabels.map((_, j) => {
-    const sd = Math.sqrt(raw.reduce((a, r) => a + (r[j]! - means[j]!) ** 2, 0) / raw.length);
-    return sd > 0 ? sd : 1;
-  });
-  const features = (p: Protocol): number[] => {
-    const r = rawFeatures(p);
-    const z = r.map((v, j) => (v - means[j]!) / sds[j]!);
-    const key = p.category ?? 'Uncategorized';
-    for (const c of hotCategories) z.push(key === c ? 1 : 0);
-    return z;
-  };
-  const featureLabels = [...continuousLabels, ...hotCategories.map((c) => `category: ${c}`)];
 
-  const X = protocols.map(features);
-  const y = protocols.map((p) => (recordsToken(p) ? 1 : 0));
+  /**
+   * Build the design matrix for every protocol against a reference set
+   * (indices into protocols). Peer rates and category standings use reference
+   * rows only; a reference row's own label is left out of its peer rates.
+   * Standardization moments come from the reference rows.
+   */
+  const design = (reference: number[]): number[][] => {
+    const inRef = new Set(reference);
+    const refBaseRate = reference.reduce((a, i) => a + y[i]!, 0) / reference.length;
 
-  // Stratified 5-fold cross-validation for honest out-of-fold metrics.
-  const folds = 5;
-  const foldOf = stratifiedFolds(y, folds, 20261114);
-  const oof = new Array<number>(protocols.length).fill(0);
-  const perFoldAuc: number[] = [];
-  for (let f = 0; f < folds; f++) {
-    const trainX = X.filter((_, i) => foldOf[i] !== f);
-    const trainY = y.filter((_, i) => foldOf[i] !== f);
-    const fit = fitLogistic(trainX, trainY, LAMBDA);
-    const foldScores: number[] = [];
-    const foldY: number[] = [];
-    for (let i = 0; i < X.length; i++) {
-      if (foldOf[i] !== f) continue;
-      oof[i] = fit.predict(X[i]!);
-      foldScores.push(oof[i]!);
-      foldY.push(y[i]!);
+    // Chain peer-odds tallies over the reference set.
+    const chainSum = new Map<string, number>();
+    const chainCnt = new Map<string, number>();
+    for (const i of reference) {
+      for (const c of protocols[i]!.chains) {
+        chainSum.set(c, (chainSum.get(c) ?? 0) + y[i]!);
+        chainCnt.set(c, (chainCnt.get(c) ?? 0) + 1);
+      }
     }
-    perFoldAuc.push(auc(foldScores, foldY));
+    const chainRate = (chain: string, selfIdx: number): number => {
+      let s = chainSum.get(chain) ?? 0;
+      let cnt = chainCnt.get(chain) ?? 0;
+      if (inRef.has(selfIdx) && protocols[selfIdx]!.chains.includes(chain)) {
+        s -= y[selfIdx]!;
+        cnt -= 1;
+      }
+      return (s + PEER_PRIOR * refBaseRate) / (cnt + PEER_PRIOR);
+    };
+
+    // Category standings over the reference set.
+    const catTvls = new Map<string, number[]>();
+    for (const i of reference) {
+      const key = protocols[i]!.category ?? 'Uncategorized';
+      const list = catTvls.get(key) ?? [];
+      list.push(protocols[i]!.tvl_usd);
+      catTvls.set(key, list);
+    }
+    const refMedianTvl = median(reference.map((i) => protocols[i]!.tvl_usd));
+
+    const rawAll = protocols.map((p, i) => {
+      const key = p.category ?? 'Uncategorized';
+      const peers = catTvls.get(key) ?? [];
+      const below = peers.filter((v) => v < p.tvl_usd).length;
+      const equal = peers.filter((v) => v === p.tvl_usd).length;
+      const pctile = peers.length > 0 ? (below + 0.5 * equal) / peers.length : 0.5;
+      const catMedian = peers.length > 0 ? median(peers) : refMedianTvl;
+      const primary = p.chains[0] ?? 'none';
+      const bestRate = Math.max(
+        ...(p.chains.length > 0 ? p.chains : ['none']).map((c) => chainRate(c, i)),
+      );
+      return [
+        ...rawBase(p),
+        chainRate(primary, i),
+        bestRate,
+        pctile,
+        Math.log10(Math.max(p.tvl_usd, 1) / catMedian),
+        Math.log1p(peers.length),
+        ...PEER_CHAINS.map((c) => (p.chains.includes(c) ? 1 : 0)),
+      ];
+    });
+
+    // Standardize the continuous + peer block (not the category one-hots,
+    // which are inserted raw between the two blocks) on reference moments.
+    const contCount = continuousLabels.length;
+    const peerCount = peerLabels.length;
+    const moments = (col: number): { mean: number; sd: number } => {
+      const vals = reference.map((i) => rawAll[i]![col]!);
+      const mean = vals.reduce((a, v) => a + v, 0) / vals.length;
+      const sd = Math.sqrt(vals.reduce((a, v) => a + (v - mean) ** 2, 0) / vals.length);
+      return { mean, sd: sd > 0 ? sd : 1 };
+    };
+    const contMoments = Array.from({ length: contCount }, (_, j) => moments(j));
+    const peerMoments = Array.from({ length: peerCount }, (_, j) => moments(contCount + j));
+
+    return protocols.map((p, i) => {
+      const raw = rawAll[i]!;
+      const z: number[] = [];
+      for (let j = 0; j < contCount; j++) {
+        z.push((raw[j]! - contMoments[j]!.mean) / contMoments[j]!.sd);
+      }
+      const key = p.category ?? 'Uncategorized';
+      for (const c of hotCategories) z.push(key === c ? 1 : 0);
+      for (let j = 0; j < peerCount; j++) {
+        z.push((raw[contCount + j]! - peerMoments[j]!.mean) / peerMoments[j]!.sd);
+      }
+      return z;
+    });
+  };
+
+  const fitOn = (reference: number[]): { weights: number[]; X: number[][] } => {
+    const X = design(reference);
+    const fit = fitLogistic(
+      reference.map((i) => X[i]!),
+      reference.map((i) => y[i]!),
+      LAMBDA,
+    );
+    return { weights: fit.weights, X };
+  };
+  const scoreWith = (weights: number[], x: number[]): number => {
+    let z = weights[0]!;
+    for (let j = 0; j < x.length; j++) z += weights[j + 1]! * x[j]!;
+    return sigmoid(z);
+  };
+
+  // Stratified 5-fold cross-validation (same seed/protocol as v2).
+  const folds = 5;
+  const crossValidate = (seed: number): { oof: number[]; perFoldAuc: number[] } => {
+    const foldOf = stratifiedFolds(y, folds, seed);
+    const oof = new Array<number>(protocols.length).fill(0);
+    const perFoldAuc: number[] = [];
+    for (let f = 0; f < folds; f++) {
+      const train = protocols.map((_, i) => i).filter((i) => foldOf[i] !== f);
+      const { weights, X } = fitOn(train);
+      const foldScores: number[] = [];
+      const foldY: number[] = [];
+      for (let i = 0; i < protocols.length; i++) {
+        if (foldOf[i] !== f) continue;
+        oof[i] = scoreWith(weights, X[i]!);
+        foldScores.push(oof[i]!);
+        foldY.push(y[i]!);
+      }
+      perFoldAuc.push(auc(foldScores, foldY));
+    }
+    return { oof, perFoldAuc };
+  };
+  const main = crossValidate(20261114);
+  const oof = main.oof;
+
+  // The same protocol repeated over five seeds: is the headline a seed fluke?
+  const repeatSeeds = [20261114, 7, 12345, 999, 31337];
+  const repeatAucs: number[] = [];
+  const repeatBriers: number[] = [];
+  for (const seed of repeatSeeds) {
+    const r = seed === 20261114 ? main : crossValidate(seed);
+    repeatAucs.push(auc(r.oof, y));
+    repeatBriers.push(brier(r.oof, y));
   }
-  const full = fitLogistic(X, y, LAMBDA);
+  const meanSd = (vals: number[]): { mean: number; sd: number } => {
+    const mean = vals.reduce((a, v) => a + v, 0) / vals.length;
+    const sd = Math.sqrt(vals.reduce((a, v) => a + (v - mean) ** 2, 0) / vals.length);
+    return { mean, sd };
+  };
+  const repAuc = meanSd(repeatAucs);
+  const repBrier = meanSd(repeatBriers);
+
+  // Walk-forward by listing cohort: train on earlier cohorts, test next year.
+  const cohortOf = (p: Protocol): string | null => (p.listed_at ? p.listed_at.slice(0, 4) : null);
+  const walkForward: ProbabilityModel['walkForward'] = [];
+  for (const testYear of ['2024', '2025', '2026']) {
+    const train = protocols
+      .map((p, i) => ({ p, i }))
+      .filter(({ p }) => cohortOf(p) !== null && cohortOf(p)! < testYear)
+      .map(({ i }) => i);
+    const test = protocols
+      .map((p, i) => ({ p, i }))
+      .filter(({ p }) => cohortOf(p) === testYear)
+      .map(({ i }) => i);
+    if (train.length === 0 || test.length === 0) continue;
+    const { weights, X } = fitOn(train);
+    const scores = test.map((i) => scoreWith(weights, X[i]!));
+    const testY = test.map((i) => y[i]!);
+    walkForward.push({
+      testYear,
+      trainN: train.length,
+      testN: test.length,
+      baseRate: testY.reduce((a, b) => a + b, 0) / testY.length,
+      auc: auc(scores, testY),
+      brier: brier(scores, testY),
+    });
+  }
+
+  const all = protocols.map((_, i) => i);
+  const full = fitOn(all);
+  const indexOfSlug = new Map(protocols.map((p, i) => [p.slug, i]));
 
   return {
     featureLabels,
@@ -336,11 +525,20 @@ export function launchProbabilityModel(snapshot: Snapshot): ProbabilityModel {
       brier: brier(oof, y),
       logLoss: logLoss(oof, y),
       baseRate: y.reduce((a, b) => a + b, 0) / y.length,
-      perFoldAuc,
+      perFoldAuc: main.perFoldAuc,
     },
+    repeated: {
+      seeds: repeatSeeds.length,
+      aucMean: repAuc.mean,
+      aucSd: repAuc.sd,
+      brierMean: repBrier.mean,
+      brierSd: repBrier.sd,
+    },
+    walkForward,
     calibration: calibration(oof, y, 10),
     predict: (p: Protocol) => {
-      const x = features(p);
+      const idx = indexOfSlug.get(p.slug);
+      const x = idx !== undefined ? full.X[idx]! : design(all)[0]!;
       const contributions = x.map((v, j) => ({
         label: featureLabels[j]!,
         contribution: full.weights[j + 1]! * v,
@@ -354,7 +552,7 @@ export function launchProbabilityModel(snapshot: Snapshot): ProbabilityModel {
         .filter((c) => Math.abs(c.contribution) > 0.02 && !indicatorOff(c.label))
         .sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution))
         .slice(0, 3);
-      return { prob: full.predict(x), factors };
+      return { prob: scoreWith(full.weights, x), factors };
     },
   };
 }
@@ -550,6 +748,21 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: unkn
         logLoss: round(probModel.cv.logLoss, 4),
         baseRate: round(probModel.cv.baseRate, 4),
         perFoldAuc: probModel.cv.perFoldAuc.map((v) => round(v, 3)),
+        repeated: {
+          seeds: probModel.repeated.seeds,
+          aucMean: round(probModel.repeated.aucMean, 4),
+          aucSd: round(probModel.repeated.aucSd, 4),
+          brierMean: round(probModel.repeated.brierMean, 4),
+          brierSd: round(probModel.repeated.brierSd, 4),
+        },
+        walkForward: probModel.walkForward.map((w) => ({
+          testYear: w.testYear,
+          trainN: w.trainN,
+          testN: w.testN,
+          baseRate: round(w.baseRate, 4),
+          auc: round(w.auc, 4),
+          brier: round(w.brier, 4),
+        })),
         coefficients: probModel.featureLabels.map((label, j) => ({
           label,
           weight: round(probModel.weights[j + 1]!, 3),
